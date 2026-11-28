@@ -7,6 +7,7 @@ import pytest
 
 from neckbeard import mcp_server
 from neckbeard.pipeline import Researcher
+from neckbeard.reader import RedditReader
 from neckbeard.reddit import RedditClient
 
 from .conftest import FakeClaude, FakeReddit, post_data
@@ -21,7 +22,7 @@ def _patch(monkeypatch, sample_threads, configured: bool = True) -> FakeClaude: 
         rc = RedditClient("id" if configured else None, "s" if configured else None, "ua",
                           transport=httpx.MockTransport(fake))
         try:
-            yield Researcher(claude, rc)  # type: ignore[arg-type]
+            yield Researcher(claude, RedditReader(rc, None))  # type: ignore[arg-type]
         finally:
             await rc.aclose()
 

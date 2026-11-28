@@ -95,11 +95,32 @@ class FakeReddit:
         return httpx.Response(404)
 
 
+class FakeSerper:
+    """Stands in for neckbeard.serper.SerperClient; returns canned candidates per call."""
+
+    def __init__(self, candidates: list[Candidate] | None = None, per_call: list[list[Candidate]] | None = None):
+        self.candidates = candidates or []
+        self.per_call = per_call  # if set, the n-th search call returns per_call[n] (or [] beyond)
+        self.calls: list[dict[str, Any]] = []
+
+    async def search(self, query: str, *, subreddit: str | None = None, time_filter: str = "all",
+                     num: int = 10) -> list[Candidate]:
+        self.calls.append({"query": query, "subreddit": subreddit, "time_filter": time_filter})
+        if self.per_call is not None:
+            n = len(self.calls) - 1
+            return [c.model_copy() for c in self.per_call[n]] if n < len(self.per_call) else []
+        return [c.model_copy() for c in self.candidates]
+
+
+def google(pid: str, title: str = "t", sub: str = "sheds") -> Candidate:
+    return Candidate(id=pid, title=title, subreddit=sub, url=f"https://www.reddit.com/r/{sub}/comments/{pid}/x/",
+                     sources=["google"])
+
+
 class FakeClaude:
     """Stands in for neckbeard.llm.Claude; records calls and returns canned structured outputs."""
 
-    def __init__(self, web_candidates: list[Candidate] | None = None):
-        self.web_candidates = web_candidates or []
+    def __init__(self) -> None:
         self.synth_inputs: list[str] = []
         self.calls: list[str] = []
 
@@ -107,10 +128,6 @@ class FakeClaude:
         self.calls.append("plan")
         return QueryPlan(restated_question=question, search_queries=["shed floor framing", "shed foundation"],
                          subreddits=["sheds", "DIY"], recency_matters=False, answer_shape="how_to")
-
-    async def discover_web(self, plan: QueryPlan, max_searches: int = 5) -> list[Candidate]:
-        self.calls.append("discover_web")
-        return list(self.web_candidates)
 
     async def triage(self, question: str, candidates: list[Candidate], n: int) -> list[str]:
         self.calls.append("triage")
@@ -127,12 +144,6 @@ class FakeClaude:
             key_insights=[CitedPoint(text="Add hurricane ties.", cite_ids=["c4"])],
             dissent=[], confidence="medium", confidence_reason="Two threads agree.", follow_up_queries=[],
         )
-
-    async def lite_answer(self, question: str, max_searches: int = 6,
-                          allow_nsfw: bool = False) -> tuple[str, list[Candidate]]:
-        self.calls.append("lite_answer")
-        self.lite_allow_nsfw = allow_nsfw
-        return "TL;DR: lite answer", list(self.web_candidates)
 
 
 @pytest.fixture

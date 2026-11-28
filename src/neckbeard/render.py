@@ -22,23 +22,31 @@ def _age(ts: float | None) -> str:
 
 
 class _Citer:
-    """Assigns stable [n] numbers to citation ids in order of first use; unknown ids are dropped."""
+    """Numbers citations [n] in order of first display and drops unknown (hallucinated) ids.
 
-    def __init__(self, sources: dict[str, SourceRef]):
+    Each point shows at most `max_shown` citations, highest-scored first, then "+N more". Hidden citations get
+    no number and don't appear in Sources; the JSON output keeps all of them.
+    """
+
+    def __init__(self, sources: dict[str, SourceRef], max_shown: int = 3):
         self.sources = sources
+        self.max_shown = max_shown
         self.order: list[str] = []
 
     def __call__(self, ids: list[str]) -> str:
+        valid = list(dict.fromkeys(cid for cid in (raw.strip().strip("[]").lower() for raw in ids)
+                                   if cid in self.sources))
+        if not valid:
+            return ""
+        shown = sorted(valid, key=lambda cid: -self.sources[cid].score)[: self.max_shown]
+        shown.sort(key=lambda cid: valid.index(cid))  # keep the model's order among the ones shown
         refs = []
-        for raw in ids:
-            cid = raw.strip().strip("[]").lower()
-            if cid not in self.sources:
-                continue
+        for cid in shown:
             if cid not in self.order:
                 self.order.append(cid)
-            n = self.order.index(cid) + 1
-            refs.append(f"[[{n}]]({self.sources[cid].permalink})")
-        return (" " + "".join(refs)) if refs else ""
+            refs.append(f"[[{self.order.index(cid) + 1}]]({self.sources[cid].permalink})")
+        more = len(valid) - len(shown)
+        return " " + "".join(refs) + (f" *+{more} more*" if more else "")
 
 
 def _points(title: str, pts: list[CitedPoint], cite: _Citer, numbered: bool = False) -> list[str]:
@@ -51,17 +59,25 @@ def _points(title: str, pts: list[CitedPoint], cite: _Citer, numbered: bool = Fa
     return lines + [""]
 
 
-def render_markdown(result: ResearchResult) -> str:
-    if result.mode == "lite":
-        lines = [f"> **Lite mode** — {result.notes[0] if result.notes else ''}", "", result.lite_markdown or ""]
-        if result.lite_sources:
-            lines += ["", "## Threads surfaced by search", ""]
-            lines += [f"- [{c.title or c.url}]({c.url})" + (f" — r/{c.subreddit}" if c.subreddit else "")
-                      for c in result.lite_sources[:15]]
-        return "\n".join(lines).strip() + "\n"
+def _sources_by_thread(cite: _Citer) -> list[str]:
+    """One entry per thread (ordered by first citation), listing the cited post/comments with their numbers."""
+    threads: dict[str, list[tuple[int, SourceRef]]] = {}
+    for n, cid in enumerate(cite.order, start=1):
+        s = cite.sources[cid]
+        threads.setdefault(s.thread_url or s.permalink, []).append((n, s))
+    lines = []
+    for i, refs in enumerate(threads.values(), start=1):
+        t = refs[0][1]
+        lines.append(f"{i}. [“{t.thread_title.strip()}”]({t.thread_url or t.permalink}) — "
+                     f"r/{t.subreddit} · {_age(t.thread_created_utc or t.created_utc)} ago")
+        cited = " · ".join(f"[[{n}]]({s.permalink}) u/{s.author}{' (OP)' if s.kind == 'post' else ''} {s.score} pts"
+                           for n, s in refs)
+        lines.append(f"   - {cited}")
+    return lines
 
+
+def render_markdown(result: ResearchResult) -> str:
     a = result.answer
-    assert a is not None
     cite = _Citer(result.sources)
     lines = ["## TL;DR", "", a.tldr, ""]
 
@@ -89,16 +105,12 @@ def render_markdown(result: ResearchResult) -> str:
 
     if cite.order:
         lines += ["", "## Sources", ""]
-        stale = 0
-        for n, cid in enumerate(cite.order, start=1):
-            s = result.sources[cid]
-            if s.created_utc and (time.time() - s.created_utc) / 86400 > STALE_DAYS:
-                stale += 1
-            who = f"u/{s.author}" + (" (OP)" if s.kind == "post" else "")
-            lines.append(f"{n}. [{who}, {s.score} pts, {_age(s.created_utc)} ago — r/{s.subreddit}: "
-                         f"“{s.thread_title}”]({s.permalink})")
-        if result.recency_matters and stale:
-            lines += ["", f"> ⚠️ {stale} cited source(s) are over 2 years old; this topic changes fast."]
+        lines += _sources_by_thread(cite)
+        if result.recency_matters:
+            stale = {s.thread_url for s in (result.sources[c] for c in cite.order)
+                     if s.thread_created_utc and (time.time() - s.thread_created_utc) / 86400 > STALE_DAYS}
+            if stale:
+                lines += ["", f"> ⚠️ {len(stale)} cited thread(s) are over 2 years old; this topic changes fast."]
     for note in result.notes:
         lines += ["", f"> {note}"]
     return "\n".join(lines).strip() + "\n"
@@ -107,13 +119,12 @@ def render_markdown(result: ResearchResult) -> str:
 def result_to_json(result: ResearchResult) -> dict[str, Any]:
     """JSON form with only the sources actually cited, keyed by citation id."""
     data = result.model_dump(exclude={"sources"})
-    if result.answer:
-        used: set[str] = set()
-        a = result.answer
-        for group in (a.recommendations, a.steps, a.key_insights, a.dissent):
-            for item in group:
-                used.update(i.strip("[]").lower() for i in item.cite_ids)
-        data["sources"] = {k: v.model_dump() for k, v in result.sources.items() if k in used}
+    used: set[str] = set()
+    a = result.answer
+    for group in (a.recommendations, a.steps, a.key_insights, a.dissent):
+        for item in group:
+            used.update(i.strip("[]").lower() for i in item.cite_ids)
+    data["sources"] = {k: v.model_dump() for k, v in result.sources.items() if k in used}
     return data
 
 
@@ -132,7 +143,7 @@ def render_candidates(cands: list[Candidate]) -> str:
         if c.created_utc:
             meta.append(f"{_age(c.created_utc)} ago")
         lines.append(f"{i}. [{c.title or c.url}]({c.url})" + (f" — {' · '.join(meta)}" if meta else ""))
-        if c.snippet and c.sources == ["reddit"]:
+        if c.snippet:
             snippet = " ".join(c.snippet.split())[:200]
             lines.append(f"   > {snippet}")
     return "\n".join(lines) + "\n"
@@ -146,6 +157,8 @@ def render_thread(thread: Thread, max_comments: int = 50) -> str:
         f"<{p.permalink}>",
         "",
     ]
+    if thread.source == "arctic":
+        lines += ["> Read from the Arctic Shift archive (a third-party copy of Reddit); recent scores may lag.", ""]
     if p.selftext.strip():
         lines += [p.selftext.strip(), ""]
     lines += ["---", ""]

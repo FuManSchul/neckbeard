@@ -99,10 +99,12 @@ def prune_comments(
     max_replies_per_comment: int = 3,
     min_reply_score: int = 2,
     max_depth: int = 4,
+    sort_top_level: bool = False,
 ) -> list[Comment]:
     """Flatten a Reddit comment listing into a pre-ordered, pruned list.
 
-    Top-level comments are kept in API order (we request sort=top). Each comment keeps at most
+    Top-level comments are kept in API order (we request sort=top from Reddit), or sorted by score when
+    `sort_top_level` is set (the archive returns them unsorted). Each comment keeps at most
     `max_replies_per_comment` of its highest-scoring replies. Deleted/removed/bot comments are dropped.
     Stops once `char_budget` characters of comment text have been collected.
     """
@@ -117,8 +119,9 @@ def prune_comments(
         nonlocal used
         items = [n["data"] for n in nodes if n.get("kind") == "t1"]
         items = [c for c in items if usable(c)]
-        if depth > 0:
+        if depth > 0 or sort_top_level:
             items = sorted(items, key=lambda c: c.get("score") or 0, reverse=True)
+        if depth > 0:
             items = [c for c in items if (c.get("score") or 0) >= min_reply_score][:max_replies_per_comment]
         for c in items:
             body = c["body"].strip()
@@ -150,6 +153,14 @@ def parse_thread(payload: list[dict[str, Any]], **prune_kwargs: Any) -> Thread:
     post_data = payload[0]["data"]["children"][0]["data"]
     comments = payload[1]["data"]["children"] if len(payload) > 1 else []
     return Thread(post=parse_post(post_data), comments=prune_comments(comments, **prune_kwargs))
+
+
+def check_thread_allowed(thread: Thread, allow_nsfw: bool) -> Thread:
+    if thread.post.quarantine:
+        raise ThreadNotAllowed(f"Thread {thread.post.id} is in a quarantined subreddit; neckbeard never reads those.")
+    if thread.post.over_18 and not allow_nsfw:
+        raise ThreadNotAllowed(f"Thread {thread.post.id} is marked NSFW; enable NSFW results to read it.")
+    return thread
 
 
 class RedditClient:
@@ -309,12 +320,7 @@ class RedditClient:
         if raw is None:
             raw = await self._get(f"/comments/{post_id}", {"sort": "top", "depth": 5, "limit": comment_limit})
             self._cache.set(key, raw, ttl_seconds=24 * 3600)
-        thread = parse_thread(raw, char_budget=char_budget)
-        if thread.post.quarantine:
-            raise ThreadNotAllowed(f"Thread {post_id} is in a quarantined subreddit; neckbeard never reads those.")
-        if thread.post.over_18 and not allow_nsfw:
-            raise ThreadNotAllowed(f"Thread {post_id} is marked NSFW; enable NSFW results to read it.")
-        return thread
+        return check_thread_allowed(parse_thread(raw, char_budget=char_budget), allow_nsfw)
 
     async def check(self) -> dict[str, Any]:
         """Connectivity check used by `neckbeard doctor`."""

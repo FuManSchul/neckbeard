@@ -7,11 +7,14 @@ import logging
 import sys
 from typing import Literal
 
+import anthropic
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from .config import get_settings
-from .llm import LLMError
+from .llm import LLMError, describe_api_error
+from .pipeline import ResearchError
+from .serper import SerperError
 from .reddit import RedditError, RedditNotConfigured
 from .render import render_candidates, render_markdown, render_thread, result_to_json
 from .service import open_researcher, search_threads
@@ -58,8 +61,10 @@ async def ask_reddit(
         async with open_researcher() as r:
             result = await r.research(question, depth=depth, subreddits=subreddits, time_filter=time_filter,
                                       allow_nsfw=_nsfw(allow_nsfw), progress=lambda m: log.info(m))
-    except (LLMError, RedditError) as e:
+    except (LLMError, RedditError, ResearchError, SerperError) as e:
         raise ToolError(str(e)) from e
+    except anthropic.AnthropicError as e:
+        raise ToolError(describe_api_error(e)) from e
     if response_format == "json":
         return json.dumps(result_to_json(result))
     return render_markdown(result)
@@ -75,7 +80,8 @@ async def search_reddit(
 ) -> str:
     """Find Reddit threads matching a query, without reading or summarizing them.
 
-    Uses the Reddit API when configured (free and fast); otherwise falls back to a reddit.com web search via Claude.
+    Uses the Reddit API when configured; otherwise Google (via Serper, if SERPER_API_KEY is set); otherwise the
+    Arctic Shift archive, which needs `subreddit` and is date-ordered rather than ranked. No Claude credits used.
     Returns a Markdown list of thread titles, links, subreddit, score, comment count and age.
 
     Args:
@@ -83,15 +89,17 @@ async def search_reddit(
         subreddit: Optional single subreddit (without r/) to restrict the search to.
         time_filter: Time window (Reddit API backend only).
         limit: Maximum number of threads to return (1-50).
-        allow_nsfw: Include NSFW (18+) posts (Reddit API backend only). Defaults to the server setting (off).
+        allow_nsfw: Include NSFW (18+) posts. Defaults to the server setting (off).
     """
     limit = max(1, min(limit, 50))
     try:
         async with open_researcher() as r:
             cands, backend = await search_threads(r, query, subreddit=subreddit, time_filter=time_filter, limit=limit,
                                                   allow_nsfw=_nsfw(allow_nsfw))
-    except (LLMError, RedditError) as e:
+    except (LLMError, RedditError, ResearchError, SerperError) as e:
         raise ToolError(str(e)) from e
+    except anthropic.AnthropicError as e:
+        raise ToolError(describe_api_error(e)) from e
     return f"<!-- backend: {backend} -->\n" + render_candidates(cands)
 
 
@@ -99,7 +107,8 @@ async def search_reddit(
 async def get_thread(url_or_id: str, max_comments: int = 50, allow_nsfw: bool | None = None) -> str:
     """Read a Reddit thread: the post plus its top comments (best replies nested), as Markdown.
 
-    Deleted, removed and AutoModerator comments are dropped. Requires Reddit API credentials.
+    Deleted, removed and AutoModerator comments are dropped. Uses the Reddit API when configured, otherwise
+    the Arctic Shift archive (a third-party copy of Reddit whose scores on recent posts may lag).
 
     Args:
         url_or_id: A reddit.com thread URL, redd.it short link, or post id.
@@ -111,7 +120,7 @@ async def get_thread(url_or_id: str, max_comments: int = 50, allow_nsfw: bool | 
         async with open_researcher() as r:
             t = await r.reddit.get_thread(url_or_id, allow_nsfw=_nsfw(allow_nsfw))
     except RedditNotConfigured as e:
-        raise ToolError(f"{e} Use search_reddit or ask_reddit instead, which work without them.") from e
+        raise ToolError(f"{e} Use search_reddit or ask_reddit instead.") from e
     except RedditError as e:
         raise ToolError(str(e)) from e
     return render_thread(t, max_comments)

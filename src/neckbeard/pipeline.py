@@ -10,7 +10,9 @@ from typing import Literal
 
 from .llm import Claude, format_thread
 from .models import Answer, Candidate, QueryPlan, ResearchResult, SourceRef, Thread
-from .reddit import RedditClient, RedditError, RedditNotConfigured, TimeFilter, is_allowed, post_to_candidate
+from .reader import RedditReader
+from .reddit import RedditError, TimeFilter, is_allowed, post_to_candidate
+from .serper import SerperClient
 
 log = logging.getLogger(__name__)
 
@@ -58,34 +60,60 @@ def merge_candidates(*groups: list[Candidate]) -> list[Candidate]:
     return sorted(merged.values(), key=lambda c: (-len(c.sources), -(c.num_comments or 0)))
 
 
+class ResearchError(RuntimeError):
+    """The pipeline couldn't find or read any threads; the message says why and what to do."""
+
+
 class Researcher:
-    def __init__(self, claude: Claude, reddit: RedditClient):
+    def __init__(self, claude: Claude, reddit: RedditReader, serper: SerperClient | None = None):
         self.claude = claude
         self.reddit = reddit
+        self.serper = serper
 
     # ------------------------------------------------------------------ discovery
 
-    async def _reddit_search(self, plan: QueryPlan, prof: DepthProfile, time_filter: TimeFilter,
-                             extra_subs: list[str], allow_nsfw: bool) -> list[Candidate]:
-        if not self.reddit.configured:
+    async def _google_search(self, plan: QueryPlan, prof: DepthProfile, time_filter: TimeFilter,
+                             user_subs: list[str]) -> list[Candidate]:
+        """Google results via Serper: the main discovery source (Reddit blocks most other indexes)."""
+        if self.serper is None:
             return []
-        subs = list(dict.fromkeys(extra_subs + plan.subreddits))[: prof.reddit_subs + len(extra_subs)]
-        jobs = [self.reddit.search(q, time_filter=time_filter, limit=15, allow_nsfw=allow_nsfw)
-                for q in plan.search_queries[:3]]
-        jobs += [self.reddit.search(plan.search_queries[0], subreddit=s, time_filter=time_filter, limit=10,
-                                    allow_nsfw=allow_nsfw)
-                 for s in subs]
+        jobs = [self.serper.search(q, time_filter=time_filter) for q in plan.search_queries[: prof.web_searches]]
+        # Subreddits the user asked for get a restricted search each, so they're actually covered.
+        jobs += [self.serper.search(plan.search_queries[0], subreddit=s, time_filter=time_filter) for s in user_subs]
+        return self._collect(await asyncio.gather(*jobs, return_exceptions=True), "google")
+
+    async def _native_search(self, plan: QueryPlan, prof: DepthProfile, time_filter: TimeFilter,
+                             user_subs: list[str], allow_nsfw: bool) -> list[Candidate]:
+        """Reddit API search when configured. Otherwise the archive's keyword search, but only when there's no
+        Serper key: it is per-subreddit, date-ordered and heavily throttled, so it's a last resort."""
+        subs = list(dict.fromkeys(user_subs + plan.subreddits))[: prof.reddit_subs + len(user_subs)]
+        if self.reddit.official is not None:
+            src = self.reddit.official
+            jobs = [src.search(q, time_filter=time_filter, limit=15, allow_nsfw=allow_nsfw)
+                    for q in plan.search_queries[:3]]
+        elif self.reddit.archive is not None and self.serper is None:
+            src = self.reddit.archive
+            jobs = []
+        else:
+            return []
+        jobs += [src.search(plan.search_queries[0], subreddit=s, time_filter=time_filter, limit=10,
+                            allow_nsfw=allow_nsfw) for s in subs]
         results = await asyncio.gather(*jobs, return_exceptions=True)
+        return self._collect([[post_to_candidate(p) for p in r] if isinstance(r, list) else r for r in results],
+                             "reddit")
+
+    @staticmethod
+    def _collect(results: list, name: str) -> list[Candidate]:  # type: ignore[type-arg]
         out: list[Candidate] = []
         for r in results:
             if isinstance(r, BaseException):
-                log.info("reddit search failed: %s", r)
-                continue
-            out += [post_to_candidate(p) for p in r]
+                log.warning("%s search failed: %s", name, r)
+            else:
+                out += r
         return out
 
     async def _enrich(self, candidates: list[Candidate], allow_nsfw: bool) -> list[Candidate]:
-        """Fill in score/comment counts for web-only candidates via /api/info; drop NSFW/quarantined ones."""
+        """Fill in score/comment counts/NSFW flags for search-only candidates; drop NSFW/quarantined ones."""
         missing = [c.id for c in candidates if c.num_comments is None]
         if not missing or not self.reddit.configured:
             return candidates
@@ -109,18 +137,11 @@ class Researcher:
 
     async def discover(self, plan: QueryPlan, prof: DepthProfile, time_filter: TimeFilter,
                        subreddits: list[str], seen: set[str], allow_nsfw: bool = False) -> list[Candidate]:
-        web, native = await asyncio.gather(
-            self.claude.discover_web(plan, max_searches=prof.web_searches),
-            self._reddit_search(plan, prof, time_filter, subreddits, allow_nsfw),
-            return_exceptions=True,
+        google, native = await asyncio.gather(
+            self._google_search(plan, prof, time_filter, subreddits),
+            self._native_search(plan, prof, time_filter, subreddits, allow_nsfw),
         )
-        groups: list[list[Candidate]] = []
-        for g, name in ((web, "web"), (native, "reddit")):
-            if isinstance(g, BaseException):
-                log.warning("%s discovery failed: %s", name, g)
-            else:
-                groups.append(g)
-        merged = [c for c in merge_candidates(*groups) if c.id not in seen]
+        merged = [c for c in merge_candidates(google, native) if c.id not in seen]
         merged = await self._enrich(merged, allow_nsfw)
         # Drop threads with no discussion at all; they can't tell us anything.
         return [c for c in merged if c.num_comments is None or c.num_comments > 0]
@@ -138,6 +159,14 @@ class Researcher:
                 threads.append(r)
         return threads
 
+    def _no_threads_found(self) -> ResearchError:
+        if self.serper is None:
+            return ResearchError(
+                "No Reddit threads found. neckbeard finds threads through Google via Serper, and SERPER_API_KEY "
+                "isn't set, so only the Arctic Shift archive's keyword search was tried (it is often throttled). "
+                "Get a free key at https://serper.dev and set SERPER_API_KEY.")
+        return ResearchError("No Reddit threads matched. Try rephrasing the question, or widen --time.")
+
     # ------------------------------------------------------------------ main entry
 
     async def research(
@@ -152,8 +181,8 @@ class Researcher:
     ) -> ResearchResult:
         subreddits = [s.removeprefix("r/") for s in (subreddits or [])]
         if not self.reddit.configured:
-            return await self.research_lite(question, depth=depth, allow_nsfw=allow_nsfw, progress=progress,
-                                            note="Reddit API not configured — answered from search results only.")
+            raise ResearchError("No way to read Reddit threads: the Arctic Shift archive is disabled "
+                                "(NECKBEARD_ARCHIVE=false) and no Reddit API credentials are set.")
 
         prof = DEPTHS[depth]
         progress("Planning searches")
@@ -169,15 +198,11 @@ class Researcher:
         text_blocks: list[str] = []
 
         for rnd in range(rounds):
-            try:
-                candidates = await self.discover(plan, prof, time_filter, subreddits, seen, allow_nsfw)
-            except RedditNotConfigured:
-                return await self.research_lite(question, depth=depth, allow_nsfw=allow_nsfw, progress=progress)
+            candidates = await self.discover(plan, prof, time_filter, subreddits, seen, allow_nsfw)
             considered += len(candidates)
             if not candidates:
                 if rnd == 0:
-                    return await self.research_lite(question, depth=depth, allow_nsfw=allow_nsfw, progress=progress,
-                                                    note="No Reddit threads found via the API; fell back to search results.")
+                    raise self._no_threads_found()
                 break
             budget = prof.threads if rnd == 0 else max(3, prof.threads // 2)
             progress(f"Triaging {len(candidates)} candidate threads")
@@ -189,8 +214,8 @@ class Researcher:
                 text_blocks.append(self._register_thread(t, len(threads) + 1, sources))
                 threads.append(t)
             if not threads:
-                return await self.research_lite(question, depth=depth, allow_nsfw=allow_nsfw, progress=progress,
-                                                note="Could not read any threads via the API; fell back to search results.")
+                raise ResearchError(f"Found {len(candidates)} candidate threads but couldn't read any of them "
+                                    "(the Arctic Shift archive may be down or missing them). Retry in a minute.")
 
             progress(f"Synthesizing answer from {len(threads)} threads")
             answer = await self.claude.synthesize(question, plan, "\n\n".join(text_blocks))
@@ -200,45 +225,36 @@ class Researcher:
             else:
                 break
 
+        assert answer is not None
+        notes = []
+        archived = sum(1 for t in threads if t.source == "arctic")
+        if archived:
+            notes.append(f"{archived} of {len(threads)} threads were read from the Arctic Shift archive, a "
+                         "third-party copy of Reddit; scores on recent posts may lag.")
         return ResearchResult(
             question=question,
-            mode="full",
             depth=depth,
             answer=answer,
             sources=sources,
             recency_matters=plan.recency_matters,
             threads_read=len(threads),
             candidates_considered=considered,
+            notes=notes,
         )
 
     @staticmethod
-    def _register_thread(thread: Thread, n: int, sources: dict[str, SourceRef]) -> str:
-        p = thread.post
+    def _register_thread(reddit_thread: Thread, n: int, sources: dict[str, SourceRef]) -> str:
+        p = reddit_thread.post
         post_cite = f"p{n}"
+        thread = {"thread_title": p.title, "thread_url": p.permalink, "thread_created_utc": p.created_utc,
+                  "subreddit": p.subreddit}
         sources[post_cite] = SourceRef(cite_id=post_cite, kind="post", permalink=p.permalink, author=p.author,
-                                       score=p.score, subreddit=p.subreddit, thread_title=p.title,
-                                       created_utc=p.created_utc)
+                                       score=p.score, created_utc=p.created_utc, **thread)
         comment_cites = []
         base = sum(1 for s in sources.values() if s.kind == "comment")
-        for i, c in enumerate(thread.comments, start=1):
+        for i, c in enumerate(reddit_thread.comments, start=1):
             cid = f"c{base + i}"
             comment_cites.append(cid)
             sources[cid] = SourceRef(cite_id=cid, kind="comment", permalink=c.permalink, author=c.author,
-                                     score=c.score, subreddit=p.subreddit, thread_title=p.title,
-                                     created_utc=c.created_utc)
-        return format_thread(thread, post_cite, comment_cites)
-
-    async def research_lite(self, question: str, *, depth: Depth = "normal", allow_nsfw: bool = False,
-                            progress: Progress = _noop, note: str | None = None) -> ResearchResult:
-        progress("Searching Reddit via web search (lite mode)")
-        searches = DEPTHS[depth].web_searches + (1 if depth == "deep" else 0)
-        text, found = await self.claude.lite_answer(question, max_searches=searches, allow_nsfw=allow_nsfw)
-        return ResearchResult(
-            question=question,
-            mode="lite",
-            depth=depth,
-            lite_markdown=text,
-            lite_sources=found,
-            candidates_considered=len(found),
-            notes=[note or "Lite mode: answered from search results without reading full threads."],
-        )
+                                     score=c.score, created_utc=c.created_utc, **thread)
+        return format_thread(reddit_thread, post_cite, comment_cites)

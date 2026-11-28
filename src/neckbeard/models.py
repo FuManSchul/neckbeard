@@ -42,6 +42,7 @@ class Comment(BaseModel):
 class Thread(BaseModel):
     post: Post
     comments: list[Comment] = Field(default_factory=list)  # pruned, pre-order (parents before replies)
+    source: Literal["reddit", "arctic"] = "reddit"  # official API, or the Arctic Shift archive
 
 
 class Candidate(BaseModel):
@@ -56,7 +57,7 @@ class Candidate(BaseModel):
     created_utc: float | None = None
     snippet: str = ""
     over_18: bool | None = None  # None = unknown (e.g. web-search-only candidate not yet enriched)
-    sources: list[str] = Field(default_factory=list)  # "web", "reddit"
+    sources: list[str] = Field(default_factory=list)  # "google", "reddit"
 
 
 # --------------------------------------------------------------------------- LLM structured outputs
@@ -119,15 +120,14 @@ class SourceRef(BaseModel):
     subreddit: str
     thread_title: str
     created_utc: float = 0.0
+    thread_url: str = ""  # the thread's permalink, for grouping sources by thread
+    thread_created_utc: float = 0.0
 
 
 class ResearchResult(BaseModel):
     question: str
-    mode: Literal["full", "lite"]
     depth: str
-    answer: Answer | None = None
-    lite_markdown: str | None = None
-    lite_sources: list[Candidate] = Field(default_factory=list)
+    answer: Answer
     sources: dict[str, SourceRef] = Field(default_factory=dict)
     recency_matters: bool = False
     threads_read: int = 0
