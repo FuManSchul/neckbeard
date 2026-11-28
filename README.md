@@ -30,12 +30,35 @@ says why instead of guessing an answer.
 
 ## Setup
 
+Build and install from this checkout. It needs [uv](https://docs.astral.sh/uv/):
+
 ```bash
-uv sync                      # or: uv tool install .   (puts `neckbeard` and `neckbeard-mcp` on PATH)
-uv run neckbeard login       # sign in with your Anthropic account in the browser (or use an API key, below)
+./install.sh                 # → ~/.local/share/neckbeard, commands linked into ~/.local/bin
+neckbeard login              # sign in with your Anthropic account in the browser (or use an API key, below)
 # then add your free Serper key (https://serper.dev) to ~/.config/neckbeard/config.toml: serper_api_key = "..."
-uv run neckbeard doctor      # checks credentials + connectivity
+neckbeard doctor             # checks credentials + connectivity
 ```
+
+### Install location
+
+The installer builds neckbeard into its own environment outside the source tree. Dependencies are pinned
+exactly by `uv.lock`, and neckbeard is installed as a regular package rather than linked to the checkout,
+so the install keeps working if the checkout moves or is deleted. Both locations are configurable:
+
+| Option | Environment variable | Default | What it sets |
+|---|---|---|---|
+| `--prefix DIR` | `NECKBEARD_PREFIX` | `~/.local/share/neckbeard` (`$XDG_DATA_HOME/neckbeard`) | Where the environment is built |
+| `--bin-dir DIR` | `NECKBEARD_BIN_DIR` | `~/.local/bin` | Where `neckbeard` and `neckbeard-mcp` are symlinked |
+| `--uv PATH` | `UV` | `uv` on PATH, then common install locations | Which uv to build with |
+
+```bash
+./install.sh --prefix /mnt/databox/Apps/neckbeard --bin-dir ~/bin
+./install.sh --uninstall [--prefix DIR --bin-dir DIR]   # removes only what the installer created
+```
+
+Re-run `./install.sh` (with the same options) after pulling changes to upgrade. The installer refuses to
+use a prefix inside the checkout, or an existing directory it didn't create. It records the source path and
+commit in `<prefix>/.neckbeard-install`.
 
 ### Anthropic credentials: account login or API key
 
@@ -206,10 +229,10 @@ Add `-v` before the command (`neckbeard -v ask …`) for pipeline logs.
 Register it with Claude Code:
 
 ```bash
-claude mcp add neckbeard -- uv run --directory /mnt/databox/Development/neckbeard neckbeard-mcp
-# or, after `uv tool install .`:
-claude mcp add neckbeard -- neckbeard-mcp
+claude mcp add neckbeard -- ~/.local/bin/neckbeard-mcp     # use your --bin-dir if you changed it
 ```
+
+`install.sh` prints this command with the right path at the end.
 
 The MCP server uses the same credentials as the CLI: your `neckbeard login` profile, or an API key from
 `~/.config/neckbeard/config.toml`. Shell exports don't reach it, so pass any environment variables
@@ -223,7 +246,7 @@ explicitly with `claude mcp add -e NAME=value …`.
 
 Agents that want to do their own reasoning can chain `search_reddit` → `get_thread` and skip the second Claude bill.
 
-Inspect it interactively with `npx @modelcontextprotocol/inspector uv run neckbeard-mcp`.
+Inspect it interactively with `npx @modelcontextprotocol/inspector ~/.local/bin/neckbeard-mcp`.
 
 ## Cost
 
@@ -235,8 +258,11 @@ Setting `NECKBEARD_TRIAGE_MODEL=claude-haiku-5-5` makes planning, discovery and 
 ## Development
 
 ```bash
-uv run pytest            # offline tests: fake Reddit API + fake Claude
+./test.sh                # offline tests: fake Reddit API + fake Claude; extra args go to pytest
 ```
+
+`test.sh` keeps its dev environment outside the checkout (`NECKBEARD_DEV_ENV`, default
+`~/.cache/neckbeard/dev-env`) and writes no `__pycache__` or `.pytest_cache`, so the repo stays source-only.
 
 Layout: `auth.py` (Anthropic login/API key) · `serper.py` (Google discovery) · `reddit.py` (API client, pruning) · `archive.py` (Arctic Shift client) · `reader.py` (source routing) · `llm.py` (Claude stages) · `pipeline.py` (orchestration) ·
 `render.py` (markdown/JSON, citation resolution) · `cli.py` · `mcp_server.py` · `service.py` (shared wiring).
